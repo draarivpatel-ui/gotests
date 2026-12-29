@@ -148,6 +148,48 @@ func Max[T int | float64](a, b T) T { return a }
 	}
 }
 
+func TestRenamedReceiverTypeParamOutputCompiles(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go command not found")
+	}
+	const src = "testdata/genericreceiver/methods.go"
+	gts, err := GenerateTests(src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gts) != 1 {
+		t.Fatalf("GenerateTests() returned %d results, want 1", len(gts))
+	}
+
+	dir := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", []byte("module genericreceiver\n\ngo 1.24\n"))
+	for _, name := range []string{"types.go", "methods.go"} {
+		b, err := os.ReadFile(filepath.Join("testdata/genericreceiver", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(name, b)
+	}
+	write("methods_test.go", gts[0].Output)
+
+	cmd := exec.Command(goBin, "test", "-count=1", "-run", "^$", ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generated test does not compile: %v\n%s\n--- methods_test.go:\n%s", err, out, gts[0].Output)
+	}
+}
+
 func TestPackageTestReportsSkipped(t *testing.T) {
 	const src = "testdata/packagetest/shapes/shapes.go"
 	var mu sync.Mutex

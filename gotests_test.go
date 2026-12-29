@@ -656,6 +656,14 @@ func TestGenerateTests(t *testing.T) {
 			want: mustReadAndFormatGoFile(t, "testdata/goldens/multiple_functions_with_only_and_excl_competing.go"),
 		},
 		{
+			name: "Generic receiver with renamed type parameters",
+			args: args{
+				srcPath:  `testdata/genericreceiver/methods.go`,
+				subtests: true,
+			},
+			want: mustReadAndFormatGoFile(t, "testdata/goldens/generic_receiver_renamed_type_parameters.go"),
+		},
+		{
 			name: "Custom importer fails",
 			args: args{
 				srcPath:  `testdata/test_filter.go`,
