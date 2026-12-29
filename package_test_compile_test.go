@@ -1,6 +1,7 @@
 package gotests
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -145,6 +146,53 @@ func Max[T int | float64](a, b T) T { return a }
 	}
 	if !reflect.DeepEqual(skipped, want) {
 		t.Errorf("skipped = %+v, want %+v", skipped, want)
+	}
+}
+
+func TestRenamedReceiverTypeParamOutputCompiles(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go command not found")
+	}
+
+	dir := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", []byte("module genericreceiver\n\ngo 1.24\n"))
+	for _, name := range []string{"types.go", "methods.go"} {
+		b, err := os.ReadFile(filepath.Join("testdata/genericreceiver", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(name, b)
+	}
+
+	for _, packageTest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("PackageTest=%v", packageTest), func(t *testing.T) {
+			_ = os.Remove(filepath.Join(dir, "methods_test.go"))
+			gts, err := GenerateTests(filepath.Join(dir, "methods.go"), &Options{PackageTest: packageTest})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gts) != 1 {
+				t.Fatalf("GenerateTests() returned %d results, want 1", len(gts))
+			}
+			write("methods_test.go", gts[0].Output)
+
+			cmd := exec.Command(goBin, "test", "-count=1", "-run", "^$", ".")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("generated test does not compile: %v\n%s\n--- methods_test.go:\n%s", err, out, gts[0].Output)
+			}
+		})
 	}
 }
 

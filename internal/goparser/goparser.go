@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/tools/go/ast/astutil"
+
 	"github.com/cweill/gotests/internal/models"
 )
 
@@ -108,14 +110,14 @@ func (p *Parser) parseFiles(fset *token.FileSet, f *ast.File, files []models.Pat
 func (p *Parser) parseFunctions(fset *token.FileSet, f *ast.File, fs []*ast.File, src []byte) []*models.Function {
 	pkg, ul, el := p.parseTypes(fset, fs)
 	// Parse type declarations to extract type parameters
-	typeParams := p.parseTypeDecls(f, fs)
+	typeDecls := p.parseTypeDecls(f, fs)
 	var funcs []*models.Function
 	for _, d := range f.Decls {
 		fDecl, ok := d.(*ast.FuncDecl)
 		if !ok {
 			continue
 		}
-		fn := parseFunc(fDecl, ul, el, typeParams)
+		fn := parseFunc(fDecl, ul, el, typeDecls)
 		markMethodConstraints(fn, pkg)
 		fn.IsBenchmark = hasBenchmarkParameter(fn, f.Imports)
 		// Extract function body source code for AI context
@@ -171,10 +173,15 @@ func typeNames(files []*ast.File) map[string]bool {
 	return names
 }
 
-// parseTypeDecls extracts type parameters from type declarations
-// Returns a map from type name to its type parameters
-func (p *Parser) parseTypeDecls(f *ast.File, fs []*ast.File) map[string][]*models.TypeParam {
-	typeParams := make(map[string][]*models.TypeParam)
+type typeDecl struct {
+	typeParams []*models.TypeParam
+	structType *ast.StructType
+}
+
+// parseTypeDecls extracts type parameters and struct declarations from generic
+// type declarations. It returns a map from type name to its declaration.
+func (p *Parser) parseTypeDecls(f *ast.File, fs []*ast.File) map[string]*typeDecl {
+	typeDecls := make(map[string]*typeDecl)
 
 	// Parse the main file and all related files
 	allFiles := append([]*ast.File{f}, fs...)
@@ -196,14 +203,18 @@ func (p *Parser) parseTypeDecls(f *ast.File, fs []*ast.File) map[string][]*model
 				if typeSpec.TypeParams != nil {
 					tps := parseTypeParams(typeSpec.TypeParams)
 					if len(tps) > 0 {
-						typeParams[typeSpec.Name.Name] = tps
+						decl := &typeDecl{typeParams: tps}
+						if st, ok := typeSpec.Type.(*ast.StructType); ok {
+							decl.structType = st
+						}
+						typeDecls[typeSpec.Name.Name] = decl
 					}
 				}
 			}
 		}
 	}
 
-	return typeParams
+	return typeDecls
 }
 
 func (p *Parser) parseTypes(fset *token.FileSet, fs []*ast.File) (*types.Package, map[string]types.Type, map[*types.Struct]ast.Expr) {
@@ -315,7 +326,7 @@ func goCode(b []byte, f *ast.File) []byte {
 	return b[furthestPos:]
 }
 
-func parseFunc(fDecl *ast.FuncDecl, ul map[string]types.Type, el map[*types.Struct]ast.Expr, typeParams map[string][]*models.TypeParam) *models.Function {
+func parseFunc(fDecl *ast.FuncDecl, ul map[string]types.Type, el map[*types.Struct]ast.Expr, typeDecls map[string]*typeDecl) *models.Function {
 	f := &models.Function{
 		Name:       fDecl.Name.String(),
 		IsExported: fDecl.Name.IsExported(),
@@ -328,9 +339,22 @@ func parseFunc(fDecl *ast.FuncDecl, ul map[string]types.Type, el map[*types.Stru
 	if f.Receiver != nil && f.Receiver.Type != nil {
 		// Extract the base type name from receiver type (e.g., "Set" from "*Set[T]" or "Set[T]")
 		typeName := extractBaseTypeName(f.Receiver.Type.Value)
-		if tps, ok := typeParams[typeName]; ok {
-			// Use the type's type parameters instead of the method's
+		if decl, ok := typeDecls[typeName]; ok {
+			// Use the type's type parameters under the names the receiver gives them.
+			tps := decl.typeParams
 			f.TypeParams = tps
+			if names, blank := receiverTypeParamNames(fDecl, tps); names != nil {
+				mapping := typeParamMapping(tps, names)
+				f.TypeParams = renameTypeParams(tps, names)
+				if len(f.Receiver.Fields) == 0 && decl.structType != nil {
+					f.Receiver.Fields = parseFieldList(decl.structType.Fields, ul)
+					renameFieldTypeParams(f.Receiver.Fields, mapping)
+					nameReceiverFields(f.Receiver, ul)
+				}
+				if blank {
+					f.Receiver.Type.Value = typeName + "[" + strings.Join(names, ", ") + "]"
+				}
+			}
 		}
 	}
 
@@ -346,6 +370,135 @@ func parseFunc(fDecl *ast.FuncDecl, ul map[string]types.Type, el map[*types.Stru
 		i++
 	}
 	return f
+}
+
+// receiverTypeParamNames returns the names a method receiver gives to the
+// type parameters of its type. A blank name is replaced by a name the method
+// does not use, because it must still be instantiated in the generated test.
+// Nil means the receiver does not name every type parameter. The result is
+// true when the receiver had a blank name.
+func receiverTypeParamNames(fDecl *ast.FuncDecl, tps []*models.TypeParam) ([]string, bool) {
+	expr := fDecl.Recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	var args []ast.Expr
+	switch v := expr.(type) {
+	case *ast.IndexExpr:
+		args = []ast.Expr{v.Index}
+	case *ast.IndexListExpr:
+		args = v.Indices
+	}
+	if len(args) != len(tps) {
+		return nil, false
+	}
+
+	used := make(map[string]bool)
+	ast.Inspect(fDecl.Type, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			used[id.Name] = true
+		}
+		return true
+	})
+	names := make([]string, len(args))
+	for i, arg := range args {
+		id, ok := arg.(*ast.Ident)
+		if !ok {
+			return nil, false
+		}
+		names[i] = id.Name
+		used[id.Name] = true
+	}
+	blank := false
+	for i, name := range names {
+		if name != "_" {
+			continue
+		}
+		blank = true
+		name = tps[i].Name
+		for used[name] {
+			name += "_"
+		}
+		names[i] = name
+		used[name] = true
+	}
+	return names, blank
+}
+
+func typeParamMapping(tps []*models.TypeParam, names []string) map[string]string {
+	mapping := make(map[string]string, len(tps))
+	for i, tp := range tps {
+		mapping[tp.Name] = names[i]
+	}
+	return mapping
+}
+
+// renameTypeParams returns a copy of tps with the given names, also renamed in
+// constraints that refer to other type parameters.
+func renameTypeParams(tps []*models.TypeParam, names []string) []*models.TypeParam {
+	mapping := typeParamMapping(tps, names)
+	renamed := make([]*models.TypeParam, len(tps))
+	for i, tp := range tps {
+		renamed[i] = &models.TypeParam{
+			Name:       names[i],
+			Constraint: renameIdents(tp.Constraint, mapping),
+		}
+	}
+	return renamed
+}
+
+// renameFieldTypeParams renames type parameters in struct field types. Fields
+// declared together share one Expression, so each is renamed only once.
+func renameFieldTypeParams(fields []*models.Field, mapping map[string]string) {
+	done := make(map[*models.Expression]bool)
+	for _, field := range fields {
+		if field.Type != nil && !done[field.Type] {
+			done[field.Type] = true
+			field.Type.Value = renameIdents(field.Type.Value, mapping)
+		}
+	}
+}
+
+// nameReceiverFields fills embedded field names from the type checker's struct.
+func nameReceiverFields(receiver *models.Receiver, ul map[string]types.Type) {
+	t, ok := ul[receiver.Type.Value]
+	if !ok {
+		return
+	}
+	st, ok := t.(*types.Struct)
+	if !ok {
+		return
+	}
+	for i, field := range receiver.Fields {
+		if i >= st.NumFields() {
+			break
+		}
+		field.Name = st.Field(i).Name()
+	}
+}
+
+// renameIdents renames type names in an expression. Selectors such as pkg.T
+// and the names of methods, fields and parameters are left alone.
+func renameIdents(expr string, mapping map[string]string) string {
+	e, err := parser.ParseExpr(expr)
+	if err != nil {
+		return expr
+	}
+	astutil.Apply(e, func(c *astutil.Cursor) bool {
+		switch n := c.Node().(type) {
+		case *ast.SelectorExpr:
+			return false
+		case *ast.Ident:
+			if _, ok := c.Parent().(*ast.Field); ok && c.Name() == "Names" {
+				return true
+			}
+			if name, ok := mapping[n.Name]; ok {
+				n.Name = name
+			}
+		}
+		return true
+	}, nil)
+	return types.ExprString(e)
 }
 
 // extractBaseTypeName extracts the base type name from a receiver type string
