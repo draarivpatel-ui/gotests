@@ -106,7 +106,7 @@ func (p *Parser) parseFiles(fset *token.FileSet, f *ast.File, files []models.Pat
 }
 
 func (p *Parser) parseFunctions(fset *token.FileSet, f *ast.File, fs []*ast.File, src []byte) []*models.Function {
-	ul, el := p.parseTypes(fset, fs)
+	pkg, ul, el := p.parseTypes(fset, fs)
 	// Parse type declarations to extract type parameters
 	typeParams := p.parseTypeDecls(f, fs)
 	var funcs []*models.Function
@@ -116,6 +116,7 @@ func (p *Parser) parseFunctions(fset *token.FileSet, f *ast.File, fs []*ast.File
 			continue
 		}
 		fn := parseFunc(fDecl, ul, el, typeParams)
+		markMethodConstraints(fn, pkg)
 		fn.IsBenchmark = hasBenchmarkParameter(fn, f.Imports)
 		// Extract function body source code for AI context
 		if fDecl.Body != nil {
@@ -205,7 +206,7 @@ func (p *Parser) parseTypeDecls(f *ast.File, fs []*ast.File) map[string][]*model
 	return typeParams
 }
 
-func (p *Parser) parseTypes(fset *token.FileSet, fs []*ast.File) (map[string]types.Type, map[*types.Struct]ast.Expr) {
+func (p *Parser) parseTypes(fset *token.FileSet, fs []*ast.File) (*types.Package, map[string]types.Type, map[*types.Struct]ast.Expr) {
 	conf := &types.Config{
 		Importer: p.Importer,
 		// Adding a NO-OP error function ignores errors and performs best-effort
@@ -216,7 +217,7 @@ func (p *Parser) parseTypes(fset *token.FileSet, fs []*ast.File) (map[string]typ
 		Types: make(map[ast.Expr]types.TypeAndValue),
 	}
 	// Note: conf.Check can fail, but since Info is not required data, it's ok.
-	conf.Check("", fset, fs, ti)
+	pkg, _ := conf.Check("", fset, fs, ti)
 	ul := make(map[string]types.Type)
 	el := make(map[*types.Struct]ast.Expr)
 	for e, t := range ti.Types {
@@ -227,7 +228,33 @@ func (p *Parser) parseTypes(fset *token.FileSet, fs []*ast.File) (map[string]typ
 			el[v] = e
 		}
 	}
-	return ul, el
+	return pkg, ul, el
+}
+
+// markMethodConstraints sets NeedsMethod on the type parameters of fn whose
+// constraint requires a method, including through a named interface.
+func markMethodConstraints(fn *models.Function, pkg *types.Package) {
+	name := fn.Name
+	if fn.Receiver != nil {
+		name = extractBaseTypeName(fn.Receiver.Type.Value)
+	}
+	var tps *types.TypeParamList
+	switch obj := pkg.Scope().Lookup(name).(type) {
+	case *types.Func:
+		tps = obj.Type().(*types.Signature).TypeParams()
+	case *types.TypeName:
+		if named, ok := obj.Type().(*types.Named); ok {
+			tps = named.TypeParams()
+		}
+	}
+	if tps.Len() != len(fn.TypeParams) {
+		return
+	}
+	for i, tp := range fn.TypeParams {
+		if iface, ok := tps.At(i).Constraint().Underlying().(*types.Interface); ok {
+			tp.NeedsMethod = iface.NumMethods() > 0
+		}
+	}
 }
 
 // extractFunctionBody extracts the source code of a function body including the braces.

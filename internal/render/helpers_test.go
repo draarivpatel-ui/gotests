@@ -171,6 +171,16 @@ func Test_mapConstraintToType(t *testing.T) {
 			want:       "string",
 		},
 		{
+			name:       "pointer constraint",
+			constraint: "interface{*T}",
+			want:       "*T",
+		},
+		{
+			name:       "union in an interface",
+			constraint: "interface{~int64 | ~string}",
+			want:       "int64",
+		},
+		{
 			name:       "numeric constraint - Integer",
 			constraint: "Integer",
 			want:       "int",

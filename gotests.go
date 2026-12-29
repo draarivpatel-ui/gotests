@@ -149,6 +149,7 @@ func generateTest(src models.Path, files []models.Path, opt *Options) (*Generate
 	}
 	// An external test package can only reach exported identifiers.
 	funcs := testableFuncs(sr.Funcs, opt.Only, opt.Exclude, opt.Exported || packageTest, tf)
+	funcs = withoutSkipped(funcs, src, opt, missingMethod)
 	if len(funcs) == 0 {
 		return nil, nil
 	}
@@ -160,17 +161,9 @@ func generateTest(src models.Path, files []models.Path, opt *Options) (*Generate
 		}
 		h.Package = srcPkg + "_test"
 		qualifier = importPackage(h, srcPkg, importPath)
-		var testable []*models.Function
-		for _, fn := range funcs {
-			if reason := goparser.QualifyTypes(fn, qualifier, sr.TypeNames); reason != "" {
-				if opt.OnSkip != nil {
-					opt.OnSkip(SkippedFunction{Path: string(src), Name: displayName(fn), Reason: reason})
-				}
-				continue
-			}
-			testable = append(testable, fn)
-		}
-		funcs = testable
+		funcs = withoutSkipped(funcs, src, opt, func(fn *models.Function) string {
+			return goparser.QualifyTypes(fn, qualifier, sr.TypeNames)
+		})
 		if len(funcs) == 0 {
 			return nil, nil
 		}
@@ -204,6 +197,33 @@ func generateTest(src models.Path, files []models.Path, opt *Options) (*Generate
 		Functions: funcs,
 		Output:    b,
 	}, nil
+}
+
+// withoutSkipped returns the funcs for which skipReason is empty and reports
+// the others to opt.OnSkip.
+func withoutSkipped(funcs []*models.Function, src models.Path, opt *Options, skipReason func(*models.Function) string) []*models.Function {
+	var testable []*models.Function
+	for _, fn := range funcs {
+		if reason := skipReason(fn); reason != "" {
+			if opt.OnSkip != nil {
+				opt.OnSkip(SkippedFunction{Path: string(src), Name: displayName(fn), Reason: reason})
+			}
+			continue
+		}
+		testable = append(testable, fn)
+	}
+	return testable
+}
+
+// missingMethod returns a non-empty reason when a type parameter of fn needs a
+// method, so that no built-in type can stand in for it in the generated test.
+func missingMethod(fn *models.Function) string {
+	for _, tp := range fn.TypeParams {
+		if tp.NeedsMethod {
+			return fmt.Sprintf("no built-in type has the methods that type parameter %s %s requires", tp.Name, tp.Constraint)
+		}
+	}
+	return ""
 }
 
 // displayName names fn as it appears in source, e.g. "Configure" or "server.Start".

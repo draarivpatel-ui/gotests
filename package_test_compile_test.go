@@ -79,6 +79,8 @@ func (l *List[S, E]) Set(s S, e E) bool { return true }
 func First[S ~[]E, E any](s S) E { return s[0] }
 
 func Keys[M ~map[K]V, K comparable, V any](m M) []K { return nil }
+
+func Ptr[T any, P interface{ *T }](p P) T { return *p }
 `
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module list\n\ngo 1.24\n"), 0o644); err != nil {
@@ -103,6 +105,46 @@ func Keys[M ~map[K]V, K comparable, V any](m M) []K { return nil }
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("generated test does not compile: %v\n%s\n--- list_test.go:\n%s", err, out, gts[0].Output)
+	}
+}
+
+func TestMethodConstraintReportsSkipped(t *testing.T) {
+	const src = `package less
+
+import "fmt"
+
+type Lesser[T any] interface{ Less(T) bool }
+
+type Sorted[T Lesser[T]] struct{ s []T }
+
+func (s *Sorted[T]) Add(v T) {}
+
+func Self[T interface{ Less(T) bool }](a, b T) bool { return a.Less(b) }
+
+func Join[K comparable, V fmt.Stringer](m map[K]V) string { return "" }
+
+func Max[T int | float64](a, b T) T { return a }
+`
+	path := filepath.Join(t.TempDir(), "less.go")
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var skipped []SkippedFunction
+	gts, err := GenerateTests(path, &Options{OnSkip: func(s SkippedFunction) { skipped = append(skipped, s) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gts) != 1 || len(gts[0].Functions) != 1 || gts[0].Functions[0].Name != "Max" {
+		t.Errorf("GenerateTests() = %+v, want a test for Max only", gts)
+	}
+	const reason = "no built-in type has the methods that type parameter "
+	want := []SkippedFunction{
+		{Path: path, Name: "Sorted[T].Add", Reason: reason + "T Lesser[T] requires"},
+		{Path: path, Name: "Self", Reason: reason + "T interface{Less(T) bool} requires"},
+		{Path: path, Name: "Join", Reason: reason + "V fmt.Stringer requires"},
+	}
+	if !reflect.DeepEqual(skipped, want) {
+		t.Errorf("skipped = %+v, want %+v", skipped, want)
 	}
 }
 
